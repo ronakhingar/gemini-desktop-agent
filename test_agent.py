@@ -144,14 +144,28 @@ class TestScreenshotsAndResponses:
             b64_str = agent.capture_screenshot_b64()
 
         decoded = base64.b64decode(b64_str)
-        assert decoded.startswith(b"\x89PNG\r\n\x1a\n")
+        assert decoded.startswith(b"\xff\xd8\xff")
+
+    def test_encode_pil_image_downscales_and_encodes_jpeg(self) -> None:
+        large_img = Image.new("RGBA", (2560, 1600), color=(20, 40, 60, 255))
+        b64_str, mime_type = agent.encode_pil_image(large_img, max_width=1280, quality=75)
+        assert mime_type == "image/jpeg"
+        decoded = Image.open(io.BytesIO(base64.b64decode(b64_str)))
+        assert decoded.format == "JPEG"
+        assert decoded.size == (1280, 800)
+
+        small_img = Image.new("RGB", (800, 600), color=(10, 20, 30))
+        b64_small, mime_small = agent.encode_pil_image(small_img, max_width=1280, quality=75)
+        assert mime_small == "image/jpeg"
+        decoded_small = Image.open(io.BytesIO(base64.b64decode(b64_small)))
+        assert decoded_small.size == (800, 600)
 
     def test_build_function_responses_format(self) -> None:
         payloads = agent.build_function_responses(
             call_results=[
                 ("call_123", "click", {"status": "success", "x": 500, "y": 500}),
             ],
-            screenshot_b64="ZmFrZV9wbmc=",
+            screenshot_b64="ZmFrZV9qcGVn",
         )
         assert len(payloads) == 1
         item = payloads[0]
@@ -165,16 +179,36 @@ class TestScreenshotsAndResponses:
         assert json.loads(text_part["text"]) == {"status": "success", "x": 500, "y": 500}
         assert img_part == {
             "type": "image",
-            "data": "ZmFrZV9wbmc=",
-            "mime_type": "image/png",
+            "data": "ZmFrZV9qcGVn",
+            "mime_type": "image/jpeg",
         }
 
     def test_missing_api_key_returns_error(self, monkeypatch, capsys) -> None:
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.setattr(agent, "_load_dotenv", lambda *a, **kw: None)
         rc = agent.run_agent("Open Stronghold 3")
         captured = capsys.readouterr()
         assert rc == 1
         assert "GEMINI_API_KEY" in captured.err
+
+    def test_load_dotenv(self, tmp_path, monkeypatch) -> None:
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            "# comment\n\nGEMINI_API_KEY='test-key-123'\nOTHER_VAR=\"hello\"\n",
+            encoding="utf-8",
+        )
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.delenv("OTHER_VAR", raising=False)
+
+        agent._load_dotenv(env_file)
+        assert agent.os.environ["GEMINI_API_KEY"] == "test-key-123"
+        assert agent.os.environ["OTHER_VAR"] == "hello"
+
+        # Existing GEMINI_API_KEY should not be overwritten
+        monkeypatch.setenv("GEMINI_API_KEY", "existing-key")
+        env_file.write_text("GEMINI_API_KEY=new-key\n", encoding="utf-8")
+        agent._load_dotenv(env_file)
+        assert agent.os.environ["GEMINI_API_KEY"] == "existing-key"
 
 
 class TestWindowManager:
@@ -217,7 +251,29 @@ class TestWindowManager:
             with pytest.raises(ValueError, match="No open window found"):
                 window_manager.find_window("NonExistentApp")
 
-    def test_capture_window_b64_mocked(self) -> None:
+    def test_capture_window_b64_quartz_in_process(self) -> None:
+        fake_cg_image = object()
+        # 4x3 BGRA buffer (blue=10, green=20, red=30, alpha=255)
+        raw_bgra = b"\x0a\x14\x1e\xff" * (4 * 3)
+        with (
+            patch.object(window_manager.Quartz, "CGWindowListCreateImage", return_value=fake_cg_image) as mock_create,
+            patch.object(window_manager.Quartz, "CGImageGetWidth", return_value=4),
+            patch.object(window_manager.Quartz, "CGImageGetHeight", return_value=3),
+            patch.object(window_manager.Quartz, "CGImageGetBytesPerRow", return_value=16),
+            patch.object(window_manager.Quartz, "CGImageGetDataProvider", return_value=object()),
+            patch.object(window_manager.Quartz, "CGDataProviderCopyData", return_value=raw_bgra),
+            patch.object(window_manager.subprocess, "run") as mock_subproc,
+        ):
+            b64_str, w, h, mime_type = window_manager.capture_window_b64(101)
+
+        mock_create.assert_called_once()
+        mock_subproc.assert_not_called()
+        assert (w, h, mime_type) == (4, 3, "image/jpeg")
+        decoded = Image.open(io.BytesIO(base64.b64decode(b64_str)))
+        assert decoded.format == "JPEG"
+        assert decoded.size == (4, 3)
+
+    def test_capture_window_b64_fallback_screencapture(self) -> None:
         buf = io.BytesIO()
         Image.new("RGB", (4, 3), color=(10, 20, 30)).save(buf, format="PNG")
         png_bytes = buf.getvalue()
@@ -229,11 +285,16 @@ class TestWindowManager:
             with open(out_path, "wb") as f:
                 f.write(png_bytes)
 
-        with patch.object(window_manager.subprocess, "run", side_effect=fake_run):
-            b64_str, w, h = window_manager.capture_window_b64(101)
+        with (
+            patch.object(window_manager.Quartz, "CGWindowListCreateImage", return_value=None),
+            patch.object(window_manager.subprocess, "run", side_effect=fake_run),
+        ):
+            b64_str, w, h, mime_type = window_manager.capture_window_b64(101)
 
-        assert (w, h) == (4, 3)
-        assert base64.b64decode(b64_str) == png_bytes
+        assert (w, h, mime_type) == (4, 3, "image/jpeg")
+        decoded = Image.open(io.BytesIO(base64.b64decode(b64_str)))
+        assert decoded.format == "JPEG"
+        assert decoded.size == (4, 3)
 
 
 class TestBackgroundDispatch:
@@ -356,3 +417,8 @@ class TestCliFlags:
         assert args_cdp.tab_index == 2
         assert args_cdp.tab_title == "Docs"
         assert args_cdp.prompt == "Scroll"
+
+    def test_default_model_is_gemini_4_hydrogen(self) -> None:
+        assert agent.DEFAULT_MODEL == "gemini-4-hydrogen"
+        args = agent.parse_args(["Open Calculator"])
+        assert args.model == "gemini-4-hydrogen"

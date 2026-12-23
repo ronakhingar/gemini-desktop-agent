@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import os
 import subprocess
 import tempfile
@@ -10,6 +11,9 @@ from typing import Any
 
 import Quartz
 from PIL import Image
+
+DEFAULT_MAX_WIDTH = 1280
+DEFAULT_JPEG_QUALITY = 75
 
 # macOS virtual keycodes (Carbon/HIToolbox Events.h)
 VIRTUAL_KEYCODES: dict[str, int] = {
@@ -106,23 +110,83 @@ def find_window(app_name: str, title_contains: str | None = None) -> dict[str, A
     raise ValueError(f"No open window found for app {app_name!r}{title_msg}")
 
 
-def capture_window_b64(window_id: int) -> tuple[str, int, int]:
-    """Capture a specific window ID (even if occluded) and return (b64_png, width, height)."""
-    fd, tmp_path = tempfile.mkstemp(suffix=".png")
-    os.close(fd)
-    try:
-        subprocess.run(
-            ["screencapture", "-l", str(window_id), "-x", "-o", tmp_path],
-            check=True,
+def encode_pil_image(
+    img: Image.Image,
+    max_width: int = DEFAULT_MAX_WIDTH,
+    quality: int = DEFAULT_JPEG_QUALITY,
+) -> tuple[str, str]:
+    """Resize img proportionally if wider than max_width and encode as JPEG."""
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    if max_width > 0 and img.width > max_width:
+        ratio = max_width / img.width
+        new_height = max(1, round(img.height * ratio))
+        img = img.resize((max_width, new_height), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality)
+    return base64.b64encode(buf.getvalue()).decode("utf-8"), "image/jpeg"
+
+
+def _cgimage_to_pil(cg_image: Any) -> Image.Image:
+    """Convert a Quartz CGImageRef into an RGB PIL.Image.Image."""
+    width = int(Quartz.CGImageGetWidth(cg_image))
+    height = int(Quartz.CGImageGetHeight(cg_image))
+    bytes_per_row = int(Quartz.CGImageGetBytesPerRow(cg_image))
+    data_provider = Quartz.CGImageGetDataProvider(cg_image)
+    raw_data = Quartz.CGDataProviderCopyData(data_provider)
+    if width <= 0 or height <= 0 or raw_data is None:
+        raise ValueError("Invalid CGImage dimensions or data")
+    return Image.frombuffer(
+        "RGBA",
+        (width, height),
+        bytes(raw_data),
+        "raw",
+        "BGRA",
+        bytes_per_row,
+        1,
+    ).convert("RGB")
+
+
+def capture_window_b64(
+    window_id: int,
+    max_width: int = DEFAULT_MAX_WIDTH,
+    quality: int = DEFAULT_JPEG_QUALITY,
+) -> tuple[str, int, int, str]:
+    """Capture a window via in-process Quartz (with screencapture fallback) as JPEG."""
+    img: Image.Image | None = None
+    create_image = getattr(Quartz, "CGWindowListCreateImage", None)
+    if create_image is not None:
+        cg_image = create_image(
+            Quartz.CGRectNull,
+            Quartz.kCGWindowListOptionIncludingWindow,
+            window_id,
+            Quartz.kCGWindowImageBoundsIgnoreFraming | Quartz.kCGWindowImageNominalResolution,
         )
-        with Image.open(tmp_path) as img:
-            width, height = img.size
-        with open(tmp_path, "rb") as f:
-            b64_str = base64.b64encode(f.read()).decode("utf-8")
-        return b64_str, width, height
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+        if cg_image is not None:
+            img = _cgimage_to_pil(cg_image)
+
+    if img is None:
+        fd, tmp_path = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        try:
+            subprocess.run(
+                ["screencapture", "-l", str(window_id), "-x", "-o", tmp_path],
+                check=True,
+            )
+            with Image.open(tmp_path) as loaded:
+                img = loaded.convert("RGB")
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+    if max_width > 0 and img.width > max_width:
+        out_w = max_width
+        out_h = max(1, round(img.height * (max_width / img.width)))
+    else:
+        out_w, out_h = img.width, img.height
+
+    b64_str, mime_type = encode_pil_image(img, max_width=max_width, quality=quality)
+    return b64_str, out_w, out_h, mime_type
 
 
 def _mouse_event_constants(button: str, event_type: str) -> tuple[int, int]:

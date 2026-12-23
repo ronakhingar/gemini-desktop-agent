@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import argparse
 import base64
-import io
 import json
 import os
 import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import mss
@@ -19,11 +19,33 @@ from PIL import Image
 
 import window_manager
 
-DEFAULT_MODEL = "gemini-helium"
+DEFAULT_MODEL = "gemini-4-hydrogen"
 DEFAULT_MAX_TURNS = 15
 DEFAULT_DELAY = 0.5
 NORMALIZED_MAX = 999
 NORMALIZED_SCALE = 1000
+
+encode_pil_image = window_manager.encode_pil_image
+
+
+def _load_dotenv(dotenv_path: str | os.PathLike[str] | None = None) -> None:
+    """Load key=value pairs from .env into os.environ if GEMINI_API_KEY is not set."""
+    if os.environ.get("GEMINI_API_KEY"):
+        return
+    path = Path(dotenv_path) if dotenv_path is not None else Path(__file__).resolve().parent / ".env"
+    if not path.is_file():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[7:].strip()
+        value = value.strip().strip('"').strip("'")
+        if key and not os.environ.get(key):
+            os.environ[key] = value
 
 pyautogui.FAILSAFE = True
 
@@ -150,14 +172,13 @@ def _drag_endpoints(
 
 
 def capture_screenshot_b64() -> str:
-    """Capture the primary desktop monitor via mss and return base64-encoded PNG."""
+    """Capture the primary desktop monitor via mss and return base64-encoded JPEG."""
     with mss.mss() as sct:
         monitor = sct.monitors[1]
         raw = sct.grab(monitor)
         img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return base64.b64encode(buf.getvalue()).decode("utf-8")
+    b64_str, _ = encode_pil_image(img)
+    return b64_str
 
 
 # ---------------------------------------------------------------------------
@@ -601,8 +622,9 @@ def execute_browser_action(
 def build_function_responses(
     call_results: list[tuple[str, str, dict[str, Any]]],
     screenshot_b64: str,
+    mime_type: str = "image/jpeg",
 ) -> list[dict[str, Any]]:
-    """Build Interactions API function_result payloads with text status and PNG screenshot."""
+    """Build Interactions API function_result payloads with text status and screenshot."""
     responses: list[dict[str, Any]] = []
     for call_id, name, result in call_results:
         responses.append(
@@ -615,7 +637,7 @@ def build_function_responses(
                     {
                         "type": "image",
                         "data": screenshot_b64,
-                        "mime_type": "image/png",
+                        "mime_type": mime_type,
                     },
                 ],
             }
@@ -638,6 +660,7 @@ def _run_loop(
     execute_fn: Callable[[str, dict[str, Any]], dict[str, Any]],
 ) -> int:
     """Shared Observe-Think-Act loop for desktop, background window, and CDP browser modes."""
+    _load_dotenv()
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         print(
@@ -655,11 +678,12 @@ def _run_loop(
     initial_screenshot = capture_fn()
     next_input: Any = [
         {"type": "text", "text": prompt},
-        {"type": "image", "data": initial_screenshot, "mime_type": "image/png"},
+        {"type": "image", "data": initial_screenshot, "mime_type": "image/jpeg"},
     ]
     previous_interaction_id: str | None = None
 
     for turn in range(1, max_turns + 1):
+        turn_start = time.monotonic()
         print(f"\n[Turn {turn}/{max_turns}] Querying {model} ({environment})...")
         create_kwargs: dict[str, Any] = {
             "model": model,
@@ -671,6 +695,8 @@ def _run_loop(
 
         interaction = client.interactions.create(**create_kwargs)
         previous_interaction_id = interaction.id
+        turn_elapsed = time.monotonic() - turn_start
+        print(f"[Turn {turn}/{max_turns}] Response received (took {turn_elapsed:.1f}s)")
 
         output_text = getattr(interaction, "output_text", None)
         if output_text:
@@ -734,7 +760,7 @@ def run_agent(
                 max_turns=max_turns,
                 delay=delay,
                 environment="browser",
-                capture_fn=lambda: base64.b64encode(page.screenshot(type="png")).decode("utf-8"),
+                capture_fn=lambda: base64.b64encode(page.screenshot(type="jpeg", quality=75)).decode("utf-8"),
                 execute_fn=lambda name, args: execute_browser_action(page, name, args),
             )
 

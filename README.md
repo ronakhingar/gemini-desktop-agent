@@ -14,7 +14,7 @@ A lightweight Python agent using the **Gemini Interactions API** (`computer_use`
 
 ## Running the Agent
 
-1. Export your API key:
+1. Export your API key (or put `GEMINI_API_KEY=...` in a local `.env` file, which is auto-loaded):
 
 ```bash
 export GEMINI_API_KEY="your-api-key-here"
@@ -31,7 +31,7 @@ cd /Users/ronakhingar/gemini-desktop-agent
 
 ### Mode 2: Background App Window (`--app`)
 
-Target a specific application window—even when it is occluded or in the background—using `screencapture -l <window_id>` and `Quartz.CGEventPostToPid`:
+Target a specific application window—even when it is occluded or in the background—using in-process Quartz `CGWindowListCreateImage` (with `screencapture -l <window_id>` fallback, downscaled to JPEG for fast turns) and `Quartz.CGEventPostToPid`:
 
 First, list all open windows to find the exact app name or window title:
 
@@ -83,7 +83,7 @@ You can also use `--tab-index 1` (default: `0`) instead of `--tab-title`.
 - `--cdp-url`: Connect to an existing Chrome/Chromium via Playwright CDP (e.g. `http://localhost:9222`).
 - `--tab-index`: Browser tab index when using `--cdp-url` (default: `0`).
 - `--tab-title`: Optional tab title substring when using `--cdp-url`.
-- `--model`: Gemini model ID (default: `gemini-helium`).
+- `--model`: Gemini model ID (default: `gemini-4-hydrogen`; e.g. `gemini-3.5-flash-lite` or `gemini-helium`).
 - `--max-turns`: Maximum Observe-Think-Act turns (default: `15`).
 - `--delay`: Seconds to wait after executing actions before taking the next screenshot (default: `0.5`).
 
