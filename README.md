@@ -1,28 +1,16 @@
-# Stronghold 3 — Gemini Computer Use macOS Desktop Agent
+# Gemini Desktop Agent
 
-A lightweight Python desktop agent that uses the **Gemini Interactions API** (`computer_use` with `environment="desktop"`) to observe your macOS screen via `mss` and control mouse/keyboard actions via `pyautogui`.
+A lightweight Python agent using the **Gemini Interactions API** (`computer_use`) to control your macOS desktop, **background (non-foreground) application windows**, and **background Chrome/Chromium tabs** via Playwright CDP.
 
 ## What You Need
 
-No large desktop app or browser bundle download is required:
-
 1. **A Gemini API Key** (free or paid tier) from [Google AI Studio](https://aistudio.google.com/).
-2. **The local `.venv` Python environment** (already configured in this folder).
+2. **The local `.venv` Python environment** (managed via `uv`).
 3. **macOS Permissions for your Terminal app** (Terminal, iTerm2, Warp, etc.):
-   - **System Settings → Privacy & Security → Screen Recording**: enable your terminal app so `mss` can capture the screen.
-   - **System Settings → Privacy & Security → Accessibility**: enable your terminal app so `pyautogui` can move/click the mouse and send keystrokes.
+   - **System Settings → Privacy & Security → Screen Recording**: enable your terminal app so `mss` and `screencapture` can capture the screen or background windows.
+   - **System Settings → Privacy & Security → Accessibility**: enable your terminal app so `pyautogui` and Quartz `CGEventPostToPid` can send mouse/keyboard events.
 
-> **Safety Fail-Safe:** `pyautogui.FAILSAFE = True` is enabled. Move your mouse cursor to the **top-left corner** of the screen at any time to immediately abort the agent.
-
-## Tip: Run Stronghold 3 in Windowed Mode
-
-For best results with desktop screenshots and click accuracy on macOS Retina displays, run Stronghold 3 in windowed mode by setting:
-
-```xml
-fullscreen="false"
-```
-
-in your Stronghold 3 graphics config file before launching the game.
+> **Safety Fail-Safe:** `pyautogui.FAILSAFE = True` is enabled in foreground desktop mode. Move your mouse cursor to the **top-left corner** of the screen at any time to immediately abort the agent.
 
 ## Running the Agent
 
@@ -32,32 +20,76 @@ in your Stronghold 3 graphics config file before launching the game.
 export GEMINI_API_KEY="your-api-key-here"
 ```
 
-2. Run the agent from this project directory using `.venv/bin/python`:
+2. Run from this project directory using `.venv/bin/python`:
+
+### Mode 1: Foreground Desktop (Default)
 
 ```bash
-cd /Users/ronakhingar/stronghold3-computer-use
-.venv/bin/python agent.py "In Stronghold 3, open the skirmish menu and start a new match."
+cd /Users/ronakhingar/gemini-desktop-agent
+.venv/bin/python agent.py "Open Calculator and compute 42 * 17."
 ```
 
-### Optional Flags
+### Mode 2: Background App Window (`--app`)
 
-- `--model`: Gemini model ID (default: `gemini-helium`; e.g. `gemini-4-hydrogen`, `gemini-3.8-flash`)
-- `--max-turns`: Maximum Observe-Think-Act turns (default: `15`)
-- `--delay`: Seconds to wait after executing actions before taking the next screenshot (default: `0.5`)
+Target a specific application window—even when it is occluded or in the background—using `screencapture -l <window_id>` and `Quartz.CGEventPostToPid`:
 
-Example with custom options:
+First, list all open windows to find the exact app name or window title:
+
+```bash
+.venv/bin/python agent.py --list-windows
+```
+
+Output format: `owner | title | window_id | pid | (x, y, widthxheight)`
+
+Then target the window without stealing focus:
+
+```bash
+.venv/bin/python agent.py --app "Google Chrome" --window-title "Docs" "Scroll down and summarize the section."
+```
+
+> **Games & CrossOver Caveat (`--focus-on-act`):** Some games and Wine/CrossOver windows (e.g., Stronghold 3) ignore `CGEventPostToPid` events when not focused. Pass `--focus-on-act` to briefly activate the target app before sending input, and run games in windowed mode (`fullscreen="false"`) for best accuracy.
+
+```bash
+.venv/bin/python agent.py --app "CrossOver" --focus-on-act "Open the skirmish menu and start a new match."
+```
+
+### Mode 3: Background Browser Tab (`--cdp-url`)
+
+Control a background Chrome/Chromium tab via Playwright CDP (`environment="browser"`) without stealing your foreground cursor or keyboard focus.
+
+Launch Chrome with remote debugging enabled:
+
+```bash
+/Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome --remote-debugging-port=9222
+```
+
+Then attach the agent to a specific tab by index or title:
 
 ```bash
 .venv/bin/python agent.py \
-  --model gemini-3.8-flash \
-  --max-turns 20 \
-  --delay 0.75 \
-  "Place a stockpile near the keep in Stronghold 3."
+  --cdp-url http://localhost:9222 \
+  --tab-title "GitHub" \
+  "Find the latest open issue and summarize it."
 ```
+
+You can also use `--tab-index 1` (default: `0`) instead of `--tab-title`.
+
+### All CLI Flags
+
+- `--list-windows`: Print all open normal-layer windows (`owner | title | window_id | pid | bounds`) and exit `0`.
+- `--app`: Target a specific app window (even in the background) by owner name.
+- `--window-title`: Optional substring filter when `--app` has multiple windows.
+- `--focus-on-act`: Briefly activate the target app before sending input (for games/CrossOver that ignore background events).
+- `--cdp-url`: Connect to an existing Chrome/Chromium via Playwright CDP (e.g. `http://localhost:9222`).
+- `--tab-index`: Browser tab index when using `--cdp-url` (default: `0`).
+- `--tab-title`: Optional tab title substring when using `--cdp-url`.
+- `--model`: Gemini model ID (default: `gemini-helium`).
+- `--max-turns`: Maximum Observe-Think-Act turns (default: `15`).
+- `--delay`: Seconds to wait after executing actions before taking the next screenshot (default: `0.5`).
 
 ## Running Tests
 
 ```bash
-cd /Users/ronakhingar/stronghold3-computer-use
-.venv/bin/pytest -v
+cd /Users/ronakhingar/gemini-desktop-agent
+.venv/bin/python -m pytest -v
 ```

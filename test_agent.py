@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from PIL import Image
 
 import agent
+import window_manager
 
 
 class TestDenormalize:
@@ -172,3 +175,184 @@ class TestScreenshotsAndResponses:
         captured = capsys.readouterr()
         assert rc == 1
         assert "GEMINI_API_KEY" in captured.err
+
+
+class TestWindowManager:
+    """Unit tests for Quartz window discovery, capture, and PID-targeted input."""
+
+    SAMPLE_WINDOWS = [
+        {
+            "window_id": 101,
+            "pid": 2001,
+            "owner": "Google Chrome",
+            "title": "Docs - Roadmap",
+            "bounds": {"x": 100, "y": 50, "width": 1000, "height": 800},
+        },
+        {
+            "window_id": 102,
+            "pid": 2001,
+            "owner": "Google Chrome",
+            "title": "GitHub - Issues",
+            "bounds": {"x": 120, "y": 70, "width": 1000, "height": 800},
+        },
+        {
+            "window_id": 205,
+            "pid": 3005,
+            "owner": "CrossOver",
+            "title": "Stronghold 3",
+            "bounds": {"x": 0, "y": 0, "width": 1280, "height": 720},
+        },
+    ]
+
+    def test_find_window_exact_and_partial(self) -> None:
+        with patch.object(window_manager, "list_windows", return_value=self.SAMPLE_WINDOWS):
+            win = window_manager.find_window("crossover")
+            assert win["window_id"] == 205
+
+            chrome = window_manager.find_window("chrome", title_contains="github")
+            assert chrome["window_id"] == 102
+
+    def test_find_window_raises_when_missing(self) -> None:
+        with patch.object(window_manager, "list_windows", return_value=self.SAMPLE_WINDOWS):
+            with pytest.raises(ValueError, match="No open window found"):
+                window_manager.find_window("NonExistentApp")
+
+    def test_capture_window_b64_mocked(self) -> None:
+        buf = io.BytesIO()
+        Image.new("RGB", (4, 3), color=(10, 20, 30)).save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
+        def fake_run(cmd, check=True):
+            assert cmd[0] == "screencapture"
+            assert cmd[1:3] == ["-l", "101"]
+            out_path = cmd[-1]
+            with open(out_path, "wb") as f:
+                f.write(png_bytes)
+
+        with patch.object(window_manager.subprocess, "run", side_effect=fake_run):
+            b64_str, w, h = window_manager.capture_window_b64(101)
+
+        assert (w, h) == (4, 3)
+        assert base64.b64decode(b64_str) == png_bytes
+
+
+class TestBackgroundDispatch:
+    """Unit tests for background window (CGEventPostToPid) and CDP browser dispatch."""
+
+    def test_execute_window_action_click_and_focus_on_act(self) -> None:
+        bounds = {"x": 100, "y": 50, "width": 1000, "height": 500}
+        with (
+            patch.object(window_manager, "send_mouse_to_pid") as mock_mouse,
+            patch.object(window_manager, "activate_app") as mock_activate,
+        ):
+            res = agent.execute_window_action(
+                "click",
+                {"x": 500, "y": 500},
+                pid=4242,
+                bounds=bounds,
+                focus_on_act=False,
+            )
+        mock_activate.assert_not_called()
+        mock_mouse.assert_called_once_with(4242, "click", 600, 300, button="left", click_count=1)
+        assert res == {"status": "success", "x": 600, "y": 300}
+
+        with (
+            patch.object(window_manager, "send_mouse_to_pid"),
+            patch.object(window_manager, "activate_app") as mock_activate2,
+        ):
+            agent.execute_window_action(
+                "click",
+                {"x": 500, "y": 500},
+                pid=4242,
+                bounds=bounds,
+                focus_on_act=True,
+            )
+        mock_activate2.assert_called_once_with(4242)
+
+    def test_execute_window_action_type_and_hotkey(self) -> None:
+        bounds = {"x": 0, "y": 0, "width": 1000, "height": 1000}
+        with (
+            patch.object(window_manager, "send_text_to_pid") as mock_text,
+            patch.object(window_manager, "send_key_to_pid") as mock_key,
+            patch.object(window_manager, "send_hotkey_to_pid") as mock_hotkey,
+        ):
+            res_type = agent.execute_window_action(
+                "type",
+                {"text": "hi", "press_enter": True},
+                pid=99,
+                bounds=bounds,
+            )
+            res_hk = agent.execute_window_action(
+                "hotkey",
+                {"keys": ["command", "c"]},
+                pid=99,
+                bounds=bounds,
+            )
+        mock_text.assert_called_once_with(99, "hi")
+        assert mock_key.call_count == 2
+        mock_hotkey.assert_called_once_with(99, ["command", "c"])
+        assert res_type == {"status": "success", "typed_length": 2}
+        assert res_hk == {"status": "success", "keys": ["command", "c"]}
+
+    def test_send_mouse_to_pid_posts_quartz_event(self) -> None:
+        fake_event = object()
+        with (
+            patch.object(window_manager.Quartz, "CGEventCreateMouseEvent", return_value=fake_event) as mock_create,
+            patch.object(window_manager.Quartz, "CGEventPostToPid") as mock_post,
+        ):
+            window_manager.send_mouse_to_pid(1234, "click", 250, 300)
+        assert mock_create.call_count == 2
+        assert mock_post.call_count == 2
+        mock_post.assert_called_with(1234, fake_event)
+
+    def test_select_cdp_page_and_execute_browser_action(self) -> None:
+        page0 = MagicMock()
+        page0.title.return_value = "Inbox"
+        page1 = MagicMock()
+        page1.title.return_value = "GitHub - Pull Requests"
+        page1.viewport_size = {"width": 1000, "height": 500}
+        browser = SimpleNamespace(contexts=[SimpleNamespace(pages=[page0, page1])])
+
+        selected = agent.select_cdp_page(browser, tab_title="github")
+        assert selected is page1
+
+        res = agent.execute_browser_action(selected, "click_at", {"x": 500, "y": 500})
+        page1.mouse.click.assert_called_once_with(500, 250)
+        assert res == {"status": "success", "x": 500, "y": 250}
+
+
+class TestCliFlags:
+    """Tests for CLI flag parsing and --list-windows."""
+
+    def test_list_windows_flag_prints_and_exits_zero(self, capsys) -> None:
+        sample = [
+            {
+                "window_id": 77,
+                "pid": 888,
+                "owner": "TextEdit",
+                "title": "Notes.txt",
+                "bounds": {"x": 10, "y": 20, "width": 600, "height": 400},
+            }
+        ]
+        with patch.object(window_manager, "list_windows", return_value=sample):
+            rc = agent.main(["--list-windows"])
+        captured = capsys.readouterr()
+        assert rc == 0
+        assert "TextEdit | Notes.txt | 77 | 888 | (10, 20, 600x400)" in captured.out
+
+    def test_parse_app_and_cdp_flags(self) -> None:
+        args_app = agent.parse_args(
+            ["--app", "CrossOver", "--window-title", "Stronghold", "--focus-on-act", "Click play"]
+        )
+        assert args_app.app == "CrossOver"
+        assert args_app.window_title == "Stronghold"
+        assert args_app.focus_on_act is True
+        assert args_app.prompt == "Click play"
+
+        args_cdp = agent.parse_args(
+            ["--cdp-url", "http://localhost:9222", "--tab-index", "2", "--tab-title", "Docs", "Scroll"]
+        )
+        assert args_cdp.cdp_url == "http://localhost:9222"
+        assert args_cdp.tab_index == 2
+        assert args_cdp.tab_title == "Docs"
+        assert args_cdp.prompt == "Scroll"

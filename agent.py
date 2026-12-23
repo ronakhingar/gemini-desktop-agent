@@ -1,4 +1,4 @@
-"""Gemini Computer Use macOS desktop agent using the Interactions API."""
+"""Gemini Computer Use macOS desktop, background-window, and CDP browser agent."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ import mss
 import pyautogui
 from google import genai
 from PIL import Image
+
+import window_manager
 
 DEFAULT_MODEL = "gemini-helium"
 DEFAULT_MAX_TURNS = 15
@@ -57,11 +59,49 @@ KEY_MAP: dict[str, str] = {
     "end": "end",
 }
 
+PLAYWRIGHT_KEY_MAP: dict[str, str] = {
+    "control": "Control",
+    "ctrl": "Control",
+    "meta": "Meta",
+    "super": "Meta",
+    "command": "Meta",
+    "cmd": "Meta",
+    "alt": "Alt",
+    "option": "Alt",
+    "shift": "Shift",
+    "return": "Enter",
+    "enter": "Enter",
+    "escape": "Escape",
+    "esc": "Escape",
+    "backspace": "Backspace",
+    "delete": "Delete",
+    "tab": "Tab",
+    "space": "Space",
+    "arrowup": "ArrowUp",
+    "up": "ArrowUp",
+    "arrowdown": "ArrowDown",
+    "down": "ArrowDown",
+    "arrowleft": "ArrowLeft",
+    "left": "ArrowLeft",
+    "arrowright": "ArrowRight",
+    "right": "ArrowRight",
+    "pageup": "PageUp",
+    "pagedown": "PageDown",
+    "home": "Home",
+    "end": "End",
+}
+
 
 def map_key(key: str) -> str:
     """Normalize Gemini key names to PyAutoGUI key identifiers for macOS."""
     cleaned = key.strip()
     return KEY_MAP.get(cleaned.lower(), cleaned.lower())
+
+
+def map_playwright_key(key: str) -> str:
+    """Normalize Gemini key names to Playwright key identifiers."""
+    cleaned = key.strip()
+    return PLAYWRIGHT_KEY_MAP.get(cleaned.lower(), cleaned)
 
 
 def denormalize_x(x: int | float, screen_width: int) -> int:
@@ -94,6 +134,21 @@ def _denormalize_point(
     )
 
 
+def _drag_endpoints(
+    args: dict[str, Any],
+    width: int,
+    height: int,
+) -> tuple[int, int, int, int]:
+    """Extract and denormalize drag start and end points."""
+    start_x_key = "start_x" if "start_x" in args else "x"
+    start_y_key = "start_y" if "start_y" in args else "y"
+    end_x_key = "end_x" if "end_x" in args else "destination_x"
+    end_y_key = "end_y" if "end_y" in args else "destination_y"
+    sx, sy = _denormalize_point(args, width, height, start_x_key, start_y_key)
+    ex, ey = _denormalize_point(args, width, height, end_x_key, end_y_key)
+    return sx, sy, ex, ey
+
+
 def capture_screenshot_b64() -> str:
     """Capture the primary desktop monitor via mss and return base64-encoded PNG."""
     with mss.mss() as sct:
@@ -103,6 +158,11 @@ def capture_screenshot_b64() -> str:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Foreground Desktop Action Handlers (PyAutoGUI)
+# ---------------------------------------------------------------------------
 
 
 def _pointer_action(
@@ -169,13 +229,7 @@ def _handle_type(args: dict[str, Any], width: int, height: int) -> dict[str, Any
 
 
 def _handle_drag_and_drop(args: dict[str, Any], width: int, height: int) -> dict[str, Any]:
-    start_x_key = "start_x" if "start_x" in args else "x"
-    start_y_key = "start_y" if "start_y" in args else "y"
-    end_x_key = "end_x" if "end_x" in args else "destination_x"
-    end_y_key = "end_y" if "end_y" in args else "destination_y"
-
-    sx, sy = _denormalize_point(args, width, height, start_x_key, start_y_key)
-    ex, ey = _denormalize_point(args, width, height, end_x_key, end_y_key)
+    sx, sy, ex, ey = _drag_endpoints(args, width, height)
     pyautogui.moveTo(sx, sy)
     pyautogui.dragTo(ex, ey, duration=0.4, button="left")
     return {"status": "success", "start": [sx, sy], "end": [ex, ey]}
@@ -276,6 +330,274 @@ def execute_desktop_action(name: str, args: dict[str, Any] | None = None) -> dic
     return handler(args or {}, screen_width, screen_height)
 
 
+# ---------------------------------------------------------------------------
+# Background Window Action Handlers (Quartz CGEventPostToPid)
+# ---------------------------------------------------------------------------
+
+
+def _window_point(args: dict[str, Any], bounds: dict[str, int]) -> tuple[int, int]:
+    px, py = _denormalize_point(args, bounds["width"], bounds["height"])
+    return bounds["x"] + px, bounds["y"] + py
+
+
+def execute_window_action(
+    name: str,
+    args: dict[str, Any] | None,
+    pid: int,
+    bounds: dict[str, int],
+    focus_on_act: bool = False,
+) -> dict[str, Any]:
+    """Dispatch a desktop action to a specific background window PID via Quartz."""
+    params = args or {}
+    if focus_on_act and name not in ("wait", "take_screenshot"):
+        window_manager.activate_app(pid)
+
+    click_specs: dict[str, tuple[str, int]] = {
+        "click": ("left", 1),
+        "double_click": ("left", 2),
+        "triple_click": ("left", 3),
+        "middle_click": ("middle", 1),
+        "right_click": ("right", 1),
+    }
+    if name in click_specs:
+        button, count = click_specs[name]
+        sx, sy = _window_point(params, bounds)
+        window_manager.send_mouse_to_pid(pid, "click", sx, sy, button=button, click_count=count)
+        return {"status": "success", "x": sx, "y": sy}
+
+    if name in ("mouse_down", "mouse_up"):
+        ev_type = "down" if name == "mouse_down" else "up"
+        button = str(params.get("button", "left"))
+        sx, sy = _window_point(params, bounds) if ("x" in params and "y" in params) else (bounds["x"], bounds["y"])
+        window_manager.send_mouse_to_pid(pid, ev_type, sx, sy, button=button)
+        return {"status": "success", "button": button, "x": sx, "y": sy}
+
+    if name == "move":
+        sx, sy = _window_point(params, bounds)
+        window_manager.send_mouse_to_pid(pid, "move", sx, sy)
+        return {"status": "success", "x": sx, "y": sy}
+
+    if name == "drag_and_drop":
+        lx1, ly1, lx2, ly2 = _drag_endpoints(params, bounds["width"], bounds["height"])
+        sx, sy = bounds["x"] + lx1, bounds["y"] + ly1
+        ex, ey = bounds["x"] + lx2, bounds["y"] + ly2
+        window_manager.send_mouse_to_pid(pid, "move", sx, sy)
+        window_manager.send_mouse_to_pid(pid, "down", sx, sy)
+        window_manager.send_mouse_to_pid(pid, "drag", ex, ey)
+        window_manager.send_mouse_to_pid(pid, "up", ex, ey)
+        return {"status": "success", "start": [sx, sy], "end": [ex, ey]}
+
+    if name == "type":
+        text = str(params.get("text", ""))
+        window_manager.send_text_to_pid(pid, text)
+        if params.get("press_enter"):
+            window_manager.send_key_to_pid(pid, "enter", is_down=True)
+            window_manager.send_key_to_pid(pid, "enter", is_down=False)
+        return {"status": "success", "typed_length": len(text)}
+
+    if name == "press_key":
+        key = str(params["key"])
+        window_manager.send_key_to_pid(pid, key, is_down=True)
+        window_manager.send_key_to_pid(pid, key, is_down=False)
+        return {"status": "success", "key": key}
+
+    if name in ("key_down", "key_up"):
+        key = str(params["key"])
+        window_manager.send_key_to_pid(pid, key, is_down=(name == "key_down"))
+        return {"status": "success", "key": key}
+
+    if name == "hotkey":
+        keys = [str(k) for k in params.get("keys", [])]
+        window_manager.send_hotkey_to_pid(pid, keys)
+        return {"status": "success", "keys": keys}
+
+    if name == "scroll":
+        if "x" in params and "y" in params:
+            sx, sy = _window_point(params, bounds)
+            window_manager.send_mouse_to_pid(pid, "move", sx, sy)
+        direction = str(params.get("direction", "down")).lower()
+        magnitude = int(params.get("magnitude_in_pixels", params.get("magnitude", 300)))
+        clicks = max(1, round(abs(magnitude) / 50))
+        deltas = {"up": (0, clicks), "down": (0, -clicks), "left": (clicks, 0), "right": (-clicks, 0)}
+        if direction not in deltas:
+            return {"status": "error", "error": f"Unknown scroll direction: {direction}"}
+        dx, dy = deltas[direction]
+        window_manager.send_scroll_to_pid(pid, dx=dx, dy=dy)
+        return {"status": "success", "direction": direction, "clicks": clicks}
+
+    if name == "wait":
+        return _handle_wait(params, bounds["width"], bounds["height"])
+
+    if name == "take_screenshot":
+        return {"status": "success"}
+
+    return {"status": "error", "error": f"Unsupported action: {name}"}
+
+
+# ---------------------------------------------------------------------------
+# Background Browser Tab Action Handlers (Playwright CDP)
+# ---------------------------------------------------------------------------
+
+
+def select_cdp_page(
+    browser: Any,
+    tab_index: int = 0,
+    tab_title: str | None = None,
+) -> Any:
+    """Select a Playwright Page from an existing CDP browser session."""
+    pages = [page for ctx in browser.contexts for page in ctx.pages]
+    if not pages:
+        raise ValueError("No open tabs found in the CDP browser session.")
+
+    if tab_title:
+        query = tab_title.strip().lower()
+        for page in pages:
+            if query in (page.title() or "").lower():
+                return page
+        raise ValueError(f"No browser tab found with title containing {tab_title!r}")
+
+    if tab_index < 0 or tab_index >= len(pages):
+        raise ValueError(f"tab_index {tab_index} out of range (0..{len(pages) - 1})")
+    return pages[tab_index]
+
+
+def execute_browser_action(
+    page: Any,
+    name: str,
+    args: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Dispatch a Computer Use action to a Playwright Page (works on background tabs)."""
+    params = args or {}
+    viewport = page.viewport_size or {"width": 1280, "height": 720}
+    width = int(viewport["width"])
+    height = int(viewport["height"])
+
+    if name in ("click", "click_at"):
+        px, py = _denormalize_point(params, width, height)
+        page.mouse.click(px, py)
+        return {"status": "success", "x": px, "y": py}
+
+    if name == "double_click":
+        px, py = _denormalize_point(params, width, height)
+        page.mouse.dblclick(px, py)
+        return {"status": "success", "x": px, "y": py}
+
+    if name == "triple_click":
+        px, py = _denormalize_point(params, width, height)
+        page.mouse.click(px, py, click_count=3)
+        return {"status": "success", "x": px, "y": py}
+
+    if name in ("right_click", "middle_click"):
+        px, py = _denormalize_point(params, width, height)
+        btn = "right" if name == "right_click" else "middle"
+        page.mouse.click(px, py, button=btn)
+        return {"status": "success", "x": px, "y": py, "button": btn}
+
+    if name in ("move", "hover_at"):
+        px, py = _denormalize_point(params, width, height)
+        page.mouse.move(px, py)
+        return {"status": "success", "x": px, "y": py}
+
+    if name in ("mouse_down", "mouse_up"):
+        button = str(params.get("button", "left"))
+        if "x" in params and "y" in params:
+            px, py = _denormalize_point(params, width, height)
+            page.mouse.move(px, py)
+        if name == "mouse_down":
+            page.mouse.down(button=button)
+        else:
+            page.mouse.up(button=button)
+        return {"status": "success", "button": button}
+
+    if name in ("type", "type_text_at"):
+        if "x" in params and "y" in params:
+            px, py = _denormalize_point(params, width, height)
+            page.mouse.click(px, py)
+        if params.get("clear_before_typing"):
+            page.keyboard.press("Meta+a")
+            page.keyboard.press("Backspace")
+        text = str(params.get("text", ""))
+        page.keyboard.type(text)
+        if params.get("press_enter"):
+            page.keyboard.press("Enter")
+        return {"status": "success", "typed_length": len(text)}
+
+    if name == "drag_and_drop":
+        sx, sy, ex, ey = _drag_endpoints(params, width, height)
+        page.mouse.move(sx, sy)
+        page.mouse.down()
+        page.mouse.move(ex, ey, steps=10)
+        page.mouse.up()
+        return {"status": "success", "start": [sx, sy], "end": [ex, ey]}
+
+    if name in ("press_key", "key_down", "key_up"):
+        key = map_playwright_key(str(params["key"]))
+        if name == "press_key":
+            page.keyboard.press(key)
+        elif name == "key_down":
+            page.keyboard.down(key)
+        else:
+            page.keyboard.up(key)
+        return {"status": "success", "key": key}
+
+    if name in ("hotkey", "key_combination"):
+        raw_keys = params.get("keys", [])
+        if isinstance(raw_keys, str):
+            raw_keys = raw_keys.split("+")
+        keys = [map_playwright_key(str(k)) for k in raw_keys if str(k).strip()]
+        if keys:
+            page.keyboard.press("+".join(keys))
+        return {"status": "success", "keys": keys}
+
+    if name in ("scroll", "scroll_at", "scroll_document"):
+        if "x" in params and "y" in params:
+            px, py = _denormalize_point(params, width, height)
+            page.mouse.move(px, py)
+        direction = str(params.get("direction", "down")).lower()
+        magnitude = int(params.get("magnitude_in_pixels", params.get("magnitude", 300)))
+        deltas = {
+            "up": (0, -abs(magnitude)),
+            "down": (0, abs(magnitude)),
+            "left": (-abs(magnitude), 0),
+            "right": (abs(magnitude), 0),
+        }
+        if direction not in deltas:
+            return {"status": "error", "error": f"Unknown scroll direction: {direction}"}
+        dx, dy = deltas[direction]
+        page.mouse.wheel(dx, dy)
+        return {"status": "success", "direction": direction, "delta": [dx, dy]}
+
+    if name == "navigate":
+        url = str(params["url"])
+        page.goto(url)
+        return {"status": "success", "url": url}
+
+    if name == "go_back":
+        page.go_back()
+        return {"status": "success"}
+
+    if name == "go_forward":
+        page.go_forward()
+        return {"status": "success"}
+
+    if name == "wait_5_seconds":
+        time.sleep(5)
+        return {"status": "success", "waited_seconds": 5}
+
+    if name == "wait":
+        return _handle_wait(params, width, height)
+
+    if name == "take_screenshot":
+        return {"status": "success"}
+
+    return {"status": "error", "error": f"Unsupported browser action: {name}"}
+
+
+# ---------------------------------------------------------------------------
+# Interactions API Loop
+# ---------------------------------------------------------------------------
+
+
 def build_function_responses(
     call_results: list[tuple[str, str, dict[str, Any]]],
     screenshot_b64: str,
@@ -306,13 +628,16 @@ def _extract_function_calls(interaction: Any) -> list[Any]:
     return [step for step in steps if getattr(step, "type", None) == "function_call"]
 
 
-def run_agent(
+def _run_loop(
     prompt: str,
-    model: str = DEFAULT_MODEL,
-    max_turns: int = DEFAULT_MAX_TURNS,
-    delay: float = DEFAULT_DELAY,
+    model: str,
+    max_turns: int,
+    delay: float,
+    environment: str,
+    capture_fn: Callable[[], str],
+    execute_fn: Callable[[str, dict[str, Any]], dict[str, Any]],
 ) -> int:
-    """Run the Observe-Think-Act desktop loop using Gemini Interactions API."""
+    """Shared Observe-Think-Act loop for desktop, background window, and CDP browser modes."""
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         print(
@@ -325,9 +650,9 @@ def run_agent(
         return 1
 
     client = genai.Client(api_key=api_key)
-    tools = [{"type": "computer_use", "environment": "desktop"}]
+    tools = [{"type": "computer_use", "environment": environment}]
 
-    initial_screenshot = capture_screenshot_b64()
+    initial_screenshot = capture_fn()
     next_input: Any = [
         {"type": "text", "text": prompt},
         {"type": "image", "data": initial_screenshot, "mime_type": "image/png"},
@@ -335,7 +660,7 @@ def run_agent(
     previous_interaction_id: str | None = None
 
     for turn in range(1, max_turns + 1):
-        print(f"\n[Turn {turn}/{max_turns}] Querying {model}...")
+        print(f"\n[Turn {turn}/{max_turns}] Querying {model} ({environment})...")
         create_kwargs: dict[str, Any] = {
             "model": model,
             "input": next_input,
@@ -362,7 +687,7 @@ def run_agent(
             args = dict(call.arguments or {})
             print(f"  -> Action: {name}({args})")
             try:
-                result = execute_desktop_action(name, args)
+                result = execute_fn(name, args)
             except pyautogui.FailSafeException:
                 print(
                     "\n[Aborted] PyAutoGUI fail-safe triggered (mouse moved to top-left corner).",
@@ -376,21 +701,129 @@ def run_agent(
         if delay > 0:
             time.sleep(delay)
 
-        screenshot_b64 = capture_screenshot_b64()
+        screenshot_b64 = capture_fn()
         next_input = build_function_responses(call_results, screenshot_b64)
 
     print(f"\n[Stopped] Reached max turns ({max_turns}).")
     return 0
 
 
+def run_agent(
+    prompt: str,
+    model: str = DEFAULT_MODEL,
+    max_turns: int = DEFAULT_MAX_TURNS,
+    delay: float = DEFAULT_DELAY,
+    app: str | None = None,
+    window_title: str | None = None,
+    focus_on_act: bool = False,
+    cdp_url: str | None = None,
+    tab_index: int = 0,
+    tab_title: str | None = None,
+) -> int:
+    """Run the agent in desktop, background-window (--app), or CDP browser (--cdp-url) mode."""
+    if cdp_url:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(cdp_url)
+            page = select_cdp_page(browser, tab_index=tab_index, tab_title=tab_title)
+            print(f"[CDP] Attached to tab: {page.title()!r} ({page.url})")
+            return _run_loop(
+                prompt=prompt,
+                model=model,
+                max_turns=max_turns,
+                delay=delay,
+                environment="browser",
+                capture_fn=lambda: base64.b64encode(page.screenshot(type="png")).decode("utf-8"),
+                execute_fn=lambda name, args: execute_browser_action(page, name, args),
+            )
+
+    if app:
+        win = window_manager.find_window(app, title_contains=window_title)
+        window_id = win["window_id"]
+        pid = win["pid"]
+        bounds = win["bounds"]
+        print(
+            f"[Window] Targeting {win['owner']!r} (title={win['title']!r}, "
+            f"id={window_id}, pid={pid}, bounds={bounds})"
+        )
+        return _run_loop(
+            prompt=prompt,
+            model=model,
+            max_turns=max_turns,
+            delay=delay,
+            environment="desktop",
+            capture_fn=lambda: window_manager.capture_window_b64(window_id)[0],
+            execute_fn=lambda name, args: execute_window_action(
+                name, args, pid=pid, bounds=bounds, focus_on_act=focus_on_act
+            ),
+        )
+
+    return _run_loop(
+        prompt=prompt,
+        model=model,
+        max_turns=max_turns,
+        delay=delay,
+        environment="desktop",
+        capture_fn=capture_screenshot_b64,
+        execute_fn=execute_desktop_action,
+    )
+
+
+def print_open_windows() -> int:
+    """Print all normal-layer open windows and return 0."""
+    for win in window_manager.list_windows():
+        b = win["bounds"]
+        bounds_str = f"({b['x']}, {b['y']}, {b['width']}x{b['height']})"
+        print(f"{win['owner']} | {win['title']} | {win['window_id']} | {win['pid']} | {bounds_str}")
+    return 0
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments."""
     parser = argparse.ArgumentParser(
-        description="Gemini Computer Use macOS desktop agent",
+        description="Gemini Computer Use macOS desktop, background-window, and CDP browser agent",
     )
     parser.add_argument(
         "prompt",
-        help="Task instruction for the desktop agent",
+        nargs="?",
+        help="Task instruction for the agent",
+    )
+    parser.add_argument(
+        "--list-windows",
+        action="store_true",
+        help="Print all open windows (owner | title | window_id | pid | bounds) and exit",
+    )
+    parser.add_argument(
+        "--app",
+        default=None,
+        help="Target a specific app window (even in the background) by name",
+    )
+    parser.add_argument(
+        "--window-title",
+        default=None,
+        help="Optional substring filter when --app has multiple windows",
+    )
+    parser.add_argument(
+        "--focus-on-act",
+        action="store_true",
+        help="Briefly activate the target app before sending input (for apps/games that ignore background events)",
+    )
+    parser.add_argument(
+        "--cdp-url",
+        default=None,
+        help="Connect to an existing Chrome/Chromium via Playwright CDP (e.g. http://localhost:9222)",
+    )
+    parser.add_argument(
+        "--tab-index",
+        type=int,
+        default=0,
+        help="Browser tab index to control when using --cdp-url (default: 0)",
+    )
+    parser.add_argument(
+        "--tab-title",
+        default=None,
+        help="Optional substring match to pick a specific browser tab when using --cdp-url",
     )
     parser.add_argument(
         "--model",
@@ -409,17 +842,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_DELAY,
         help=f"Seconds to wait after executing actions before screenshot (default: {DEFAULT_DELAY})",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not args.list_windows and not args.prompt:
+        parser.error("prompt is required unless --list-windows is specified")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
     args = parse_args(argv)
+    if args.list_windows:
+        return print_open_windows()
     return run_agent(
         prompt=args.prompt,
         model=args.model,
         max_turns=args.max_turns,
         delay=args.delay,
+        app=args.app,
+        window_title=args.window_title,
+        focus_on_act=args.focus_on_act,
+        cdp_url=args.cdp_url,
+        tab_index=args.tab_index,
+        tab_title=args.tab_title,
     )
 
 
