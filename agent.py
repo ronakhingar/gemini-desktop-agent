@@ -367,11 +367,14 @@ def execute_window_action(
     pid: int,
     bounds: dict[str, int],
     focus_on_act: bool = False,
+    window_id: int | None = None,
 ) -> dict[str, Any]:
     """Dispatch a desktop action to a specific background window PID via Quartz."""
     params = args or {}
     if focus_on_act and name not in ("wait", "take_screenshot"):
         window_manager.activate_app(pid)
+        if window_id is not None:
+            bounds = window_manager.get_window_bounds(window_id) or bounds
 
     click_specs: dict[str, tuple[str, int]] = {
         "click": ("left", 1),
@@ -768,7 +771,11 @@ def run_agent(
         win = window_manager.find_window(app, title_contains=window_title)
         window_id = win["window_id"]
         pid = win["pid"]
-        bounds = win["bounds"]
+        if focus_on_act:
+            window_manager.activate_app(pid)
+            bounds = window_manager.get_window_bounds(window_id) or win["bounds"]
+        else:
+            bounds = win["bounds"]
         print(
             f"[Window] Targeting {win['owner']!r} (title={win['title']!r}, "
             f"id={window_id}, pid={pid}, bounds={bounds})"
@@ -781,7 +788,7 @@ def run_agent(
             environment="desktop",
             capture_fn=lambda: window_manager.capture_window_b64(window_id)[0],
             execute_fn=lambda name, args: execute_window_action(
-                name, args, pid=pid, bounds=bounds, focus_on_act=focus_on_act
+                name, args, pid=pid, bounds=bounds, focus_on_act=focus_on_act, window_id=window_id
             ),
         )
 

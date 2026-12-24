@@ -110,6 +110,14 @@ def find_window(app_name: str, title_contains: str | None = None) -> dict[str, A
     raise ValueError(f"No open window found for app {app_name!r}{title_msg}")
 
 
+def get_window_bounds(window_id: int) -> dict[str, int] | None:
+    """Return the latest bounds dict for window_id, or None if not found."""
+    for win in list_windows():
+        if win["window_id"] == window_id:
+            return win["bounds"]
+    return None
+
+
 def encode_pil_image(
     img: Image.Image,
     max_width: int = DEFAULT_MAX_WIDTH,
