@@ -54,9 +54,16 @@ class TestActionDispatch:
             yield
 
     def test_click(self) -> None:
-        with patch.object(agent.pyautogui, "click") as mock_click:
+        with (
+            patch.object(agent.pyautogui, "moveTo") as mock_move,
+            patch.object(agent.pyautogui, "mouseDown") as mock_down,
+            patch.object(agent.pyautogui, "mouseUp") as mock_up,
+            patch.object(agent.time, "sleep"),
+        ):
             res = agent.execute_desktop_action("click", {"x": 500, "y": 250})
-        mock_click.assert_called_once_with(x=500, y=250)
+        mock_move.assert_called_once_with(500, 250)
+        mock_down.assert_called_once_with(x=500, y=250, button="left")
+        mock_up.assert_called_once_with(x=500, y=250, button="left")
         assert res == {"status": "success", "x": 500, "y": 250}
 
     def test_right_click(self) -> None:

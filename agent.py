@@ -199,7 +199,12 @@ def _pointer_action(
 
 
 def _handle_click(args: dict[str, Any], width: int, height: int) -> dict[str, Any]:
-    return _pointer_action(pyautogui.click, args, width, height)
+    px, py = _denormalize_point(args, width, height)
+    pyautogui.moveTo(px, py)
+    pyautogui.mouseDown(x=px, y=py, button="left")
+    time.sleep(0.08)
+    pyautogui.mouseUp(x=px, y=py, button="left")
+    return {"status": "success", "x": px, "y": py}
 
 
 def _handle_double_click(args: dict[str, Any], width: int, height: int) -> dict[str, Any]:
