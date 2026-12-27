@@ -10,7 +10,7 @@ import tempfile
 from typing import Any
 
 import Quartz
-from PIL import Image
+from PIL import Image, ImageDraw
 
 DEFAULT_MAX_WIDTH = 1280
 DEFAULT_JPEG_QUALITY = 75
@@ -155,10 +155,34 @@ def _cgimage_to_pil(cg_image: Any) -> Image.Image:
     ).convert("RGB")
 
 
+def draw_cursor_overlay(img: Image.Image, rel_x: float, rel_y: float) -> Image.Image:
+    """Draw a crisp red/white crosshair + circle at (rel_x, rel_y) if inside img bounds."""
+    if not (0 <= rel_x < img.width and 0 <= rel_y < img.height):
+        return img
+
+    out = img.copy()
+    draw = ImageDraw.Draw(out)
+    cx, cy = int(rel_x), int(rel_y)
+    r = 8
+    cross = 12
+
+    # White outer stroke for contrast on dark backgrounds, red inner stroke for light ones.
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline="white", width=3)
+    draw.line((cx - cross, cy, cx + cross, cy), fill="white", width=3)
+    draw.line((cx, cy - cross, cx, cy + cross), fill="white", width=3)
+
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline="red", width=1)
+    draw.line((cx - cross, cy, cx + cross, cy), fill="red", width=1)
+    draw.line((cx, cy - cross, cx, cy + cross), fill="red", width=1)
+    return out
+
+
 def capture_window_b64(
     window_id: int,
     max_width: int = DEFAULT_MAX_WIDTH,
     quality: int = DEFAULT_JPEG_QUALITY,
+    cursor_pos: tuple[float, float] | None = None,
+    bounds: dict[str, int] | None = None,
 ) -> tuple[str, int, int, str]:
     """Capture a window via in-process Quartz (with screencapture fallback) as JPEG."""
     img: Image.Image | None = None
@@ -186,6 +210,17 @@ def capture_window_b64(
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
+
+    if cursor_pos is not None:
+        win_bounds = bounds if bounds is not None else get_window_bounds(window_id)
+        if win_bounds and win_bounds.get("width", 0) > 0 and win_bounds.get("height", 0) > 0:
+            rel_x = cursor_pos[0] - win_bounds["x"]
+            rel_y = cursor_pos[1] - win_bounds["y"]
+            if img.width != win_bounds["width"]:
+                rel_x *= img.width / win_bounds["width"]
+            if img.height != win_bounds["height"]:
+                rel_y *= img.height / win_bounds["height"]
+            img = draw_cursor_overlay(img, rel_x, rel_y)
 
     if max_width > 0 and img.width > max_width:
         out_w = max_width

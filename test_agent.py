@@ -304,6 +304,23 @@ class TestWindowManager:
         assert decoded.size == (4, 3)
 
 
+    def test_draw_cursor_overlay_inside_and_outside(self) -> None:
+        base_img = Image.new("RGB", (100, 80), color=(0, 0, 0))
+
+        # Outside bounds -> returns img unchanged
+        outside = window_manager.draw_cursor_overlay(base_img, -1, 40)
+        assert outside is base_img
+        outside_max = window_manager.draw_cursor_overlay(base_img, 100, 40)
+        assert outside_max is base_img
+
+        # Inside bounds -> draws on a copy, leaving original untouched
+        drawn = window_manager.draw_cursor_overlay(base_img, 50, 40)
+        assert drawn is not base_img
+        assert base_img.getpixel((50, 40)) == (0, 0, 0)
+        # Center crosshair pixel should be painted (red/white)
+        assert drawn.getpixel((50, 40)) != (0, 0, 0)
+
+
 class TestBackgroundDispatch:
     """Unit tests for background window (CGEventPostToPid) and CDP browser dispatch."""
 
@@ -324,18 +341,33 @@ class TestBackgroundDispatch:
         mock_mouse.assert_called_once_with(4242, "click", 600, 300, button="left", click_count=1)
         assert res == {"status": "success", "x": 600, "y": 300}
 
+        refreshed_bounds = {"x": 200, "y": 100, "width": 1000, "height": 500}
         with (
-            patch.object(window_manager, "send_mouse_to_pid"),
+            patch.object(window_manager, "send_mouse_to_pid") as mock_mouse2,
             patch.object(window_manager, "activate_app") as mock_activate2,
+            patch.object(window_manager, "get_window_bounds", return_value=refreshed_bounds) as mock_bounds,
+            patch.object(agent.pyautogui, "moveTo") as mock_move,
+            patch.object(agent.pyautogui, "mouseDown") as mock_down,
+            patch.object(agent.pyautogui, "mouseUp") as mock_up,
+            patch.object(agent.time, "sleep") as mock_sleep,
         ):
-            agent.execute_window_action(
+            res_fg = agent.execute_window_action(
                 "click",
                 {"x": 500, "y": 500},
                 pid=4242,
                 bounds=bounds,
                 focus_on_act=True,
+                window_id=999,
             )
         mock_activate2.assert_called_once_with(4242)
+        mock_bounds.assert_called_once_with(999)
+        mock_mouse2.assert_not_called()
+        # 500/1000 * 1000 = 500; 500/1000 * 500 = 250 -> (200+500, 100+250) = (700, 350)
+        mock_move.assert_called_once_with(700, 350)
+        mock_down.assert_called_once_with(x=700, y=350, button="left")
+        mock_sleep.assert_called_once_with(0.08)
+        mock_up.assert_called_once_with(x=700, y=350, button="left")
+        assert res_fg == {"status": "success", "x": 700, "y": 350}
 
     def test_execute_window_action_type_and_hotkey(self) -> None:
         bounds = {"x": 0, "y": 0, "width": 1000, "height": 1000}
@@ -429,3 +461,8 @@ class TestCliFlags:
         assert agent.DEFAULT_MODEL == "gemini-4-hydrogen"
         args = agent.parse_args(["Open Calculator"])
         assert args.model == "gemini-4-hydrogen"
+        assert args.no_cursor_overlay is False
+
+    def test_no_cursor_overlay_flag(self) -> None:
+        args = agent.parse_args(["--no-cursor-overlay", "Open Calculator"])
+        assert args.no_cursor_overlay is True

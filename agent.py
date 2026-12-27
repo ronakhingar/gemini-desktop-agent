@@ -26,6 +26,7 @@ NORMALIZED_MAX = 999
 NORMALIZED_SCALE = 1000
 
 encode_pil_image = window_manager.encode_pil_image
+draw_cursor_overlay = window_manager.draw_cursor_overlay
 
 
 def _load_dotenv(dotenv_path: str | os.PathLike[str] | None = None) -> None:
@@ -171,12 +172,20 @@ def _drag_endpoints(
     return sx, sy, ex, ey
 
 
-def capture_screenshot_b64() -> str:
+def capture_screenshot_b64(cursor_pos: tuple[float, float] | None = None) -> str:
     """Capture the primary desktop monitor via mss and return base64-encoded JPEG."""
     with mss.mss() as sct:
         monitor = sct.monitors[1]
         raw = sct.grab(monitor)
         img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+    if cursor_pos is not None:
+        rel_x = cursor_pos[0] - monitor.get("left", 0)
+        rel_y = cursor_pos[1] - monitor.get("top", 0)
+        if monitor.get("width", 0) > 0 and img.width != monitor["width"]:
+            rel_x *= img.width / monitor["width"]
+        if monitor.get("height", 0) > 0 and img.height != monitor["height"]:
+            rel_y *= img.height / monitor["height"]
+        img = draw_cursor_overlay(img, rel_x, rel_y)
     b64_str, _ = encode_pil_image(img)
     return b64_str
 
@@ -366,6 +375,79 @@ def _window_point(args: dict[str, Any], bounds: dict[str, int]) -> tuple[int, in
     return bounds["x"] + px, bounds["y"] + py
 
 
+def _execute_foreground_window_action(
+    name: str,
+    params: dict[str, Any],
+    bounds: dict[str, int],
+) -> dict[str, Any]:
+    """Dispatch a window-cropped action to foreground PyAutoGUI at screen coordinates."""
+    if name == "click":
+        sx, sy = _window_point(params, bounds)
+        pyautogui.moveTo(sx, sy)
+        pyautogui.mouseDown(x=sx, y=sy, button="left")
+        time.sleep(0.08)
+        pyautogui.mouseUp(x=sx, y=sy, button="left")
+        return {"status": "success", "x": sx, "y": sy}
+
+    fg_click_fns: dict[str, Callable[..., Any]] = {
+        "double_click": pyautogui.doubleClick,
+        "triple_click": pyautogui.tripleClick,
+        "middle_click": pyautogui.middleClick,
+        "right_click": pyautogui.rightClick,
+    }
+    if name in fg_click_fns:
+        sx, sy = _window_point(params, bounds)
+        fg_click_fns[name](x=sx, y=sy)
+        return {"status": "success", "x": sx, "y": sy}
+
+    if name in ("mouse_down", "mouse_up"):
+        button = str(params.get("button", "left"))
+        fn = pyautogui.mouseDown if name == "mouse_down" else pyautogui.mouseUp
+        if "x" in params and "y" in params:
+            sx, sy = _window_point(params, bounds)
+            fn(x=sx, y=sy, button=button)
+            return {"status": "success", "button": button, "x": sx, "y": sy}
+        fn(button=button)
+        return {"status": "success", "button": button}
+
+    if name == "move":
+        sx, sy = _window_point(params, bounds)
+        pyautogui.moveTo(sx, sy)
+        return {"status": "success", "x": sx, "y": sy}
+
+    if name == "drag_and_drop":
+        lx1, ly1, lx2, ly2 = _drag_endpoints(params, bounds["width"], bounds["height"])
+        sx, sy = bounds["x"] + lx1, bounds["y"] + ly1
+        ex, ey = bounds["x"] + lx2, bounds["y"] + ly2
+        pyautogui.moveTo(sx, sy)
+        pyautogui.dragTo(ex, ey, duration=0.4, button="left")
+        return {"status": "success", "start": [sx, sy], "end": [ex, ey]}
+
+    if name == "type":
+        return _handle_type(params, bounds["width"], bounds["height"])
+
+    if name == "press_key":
+        return _handle_press_key(params, bounds["width"], bounds["height"])
+
+    if name == "key_down":
+        return _handle_key_down(params, bounds["width"], bounds["height"])
+
+    if name == "key_up":
+        return _handle_key_up(params, bounds["width"], bounds["height"])
+
+    if name == "hotkey":
+        return _handle_hotkey(params, bounds["width"], bounds["height"])
+
+    if name == "scroll":
+        if "x" in params and "y" in params:
+            sx, sy = _window_point(params, bounds)
+            pyautogui.moveTo(sx, sy)
+        scroll_args = {k: v for k, v in params.items() if k not in ("x", "y")}
+        return _handle_scroll(scroll_args, bounds["width"], bounds["height"])
+
+    return {"status": "error", "error": f"Unsupported action: {name}"}
+
+
 def execute_window_action(
     name: str,
     args: dict[str, Any] | None,
@@ -374,12 +456,19 @@ def execute_window_action(
     focus_on_act: bool = False,
     window_id: int | None = None,
 ) -> dict[str, Any]:
-    """Dispatch a desktop action to a specific background window PID via Quartz."""
+    """Dispatch a desktop action to a window via foreground PyAutoGUI or Quartz CGEventPostToPid."""
     params = args or {}
-    if focus_on_act and name not in ("wait", "take_screenshot"):
+    if name == "wait":
+        return _handle_wait(params, bounds["width"], bounds["height"])
+
+    if name == "take_screenshot":
+        return {"status": "success"}
+
+    if focus_on_act:
         window_manager.activate_app(pid)
         if window_id is not None:
             bounds = window_manager.get_window_bounds(window_id) or bounds
+        return _execute_foreground_window_action(name, params, bounds)
 
     click_specs: dict[str, tuple[str, int]] = {
         "click": ("left", 1),
@@ -753,6 +842,7 @@ def run_agent(
     cdp_url: str | None = None,
     tab_index: int = 0,
     tab_title: str | None = None,
+    cursor_overlay: bool = True,
 ) -> int:
     """Run the agent in desktop, background-window (--app), or CDP browser (--cdp-url) mode."""
     if cdp_url:
@@ -785,13 +875,23 @@ def run_agent(
             f"[Window] Targeting {win['owner']!r} (title={win['title']!r}, "
             f"id={window_id}, pid={pid}, bounds={bounds})"
         )
+
+        def _capture_window() -> str:
+            cpos = pyautogui.position() if cursor_overlay else None
+            cur_bounds = window_manager.get_window_bounds(window_id) or bounds
+            return window_manager.capture_window_b64(
+                window_id,
+                cursor_pos=cpos,
+                bounds=cur_bounds,
+            )[0]
+
         return _run_loop(
             prompt=prompt,
             model=model,
             max_turns=max_turns,
             delay=delay,
             environment="desktop",
-            capture_fn=lambda: window_manager.capture_window_b64(window_id)[0],
+            capture_fn=_capture_window,
             execute_fn=lambda name, args: execute_window_action(
                 name, args, pid=pid, bounds=bounds, focus_on_act=focus_on_act, window_id=window_id
             ),
@@ -803,7 +903,9 @@ def run_agent(
         max_turns=max_turns,
         delay=delay,
         environment="desktop",
-        capture_fn=capture_screenshot_b64,
+        capture_fn=lambda: capture_screenshot_b64(
+            cursor_pos=pyautogui.position() if cursor_overlay else None
+        ),
         execute_fn=execute_desktop_action,
     )
 
@@ -880,6 +982,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_DELAY,
         help=f"Seconds to wait after executing actions before screenshot (default: {DEFAULT_DELAY})",
     )
+    parser.add_argument(
+        "--no-cursor-overlay",
+        action="store_true",
+        help="Disable drawing the red/white cursor position overlay on captured screenshots",
+    )
     args = parser.parse_args(argv)
     if not args.list_windows and not args.prompt:
         parser.error("prompt is required unless --list-windows is specified")
@@ -902,6 +1009,7 @@ def main(argv: list[str] | None = None) -> int:
         cdp_url=args.cdp_url,
         tab_index=args.tab_index,
         tab_title=args.tab_title,
+        cursor_overlay=not args.no_cursor_overlay,
     )
 
 

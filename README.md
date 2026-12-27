@@ -47,7 +47,7 @@ Then target the window without stealing focus:
 .venv/bin/python agent.py --app "Google Chrome" --window-title "Docs" "Scroll down and summarize the section."
 ```
 
-> **Games & CrossOver Caveat (`--focus-on-act`):** Some games and Wine/CrossOver windows (e.g., Stronghold 3) ignore `CGEventPostToPid` events when not focused. Pass `--focus-on-act` to briefly activate the target app before sending input, and run games in windowed mode (`fullscreen="false"`) for best accuracy.
+> **Games & CrossOver Caveat (`--focus-on-act`):** Some games and Wine/CrossOver windows (e.g., Stronghold 3) ignore `CGEventPostToPid` events. Pass `--focus-on-act` to combine **cropped window vision** (no Dock/Stage Manager distractions) with **foreground hardware input** (`pyautogui`) and a live **cursor overlay** (disable with `--no-cursor-overlay`), and run games in windowed mode (`fullscreen="false"`) for best accuracy.
 
 ```bash
 .venv/bin/python agent.py --app "CrossOver" --focus-on-act "Open the skirmish menu and start a new match."
@@ -79,7 +79,8 @@ You can also use `--tab-index 1` (default: `0`) instead of `--tab-title`.
 - `--list-windows`: Print all open normal-layer windows (`owner | title | window_id | pid | bounds`) and exit `0`.
 - `--app`: Target a specific app window (even in the background) by owner name.
 - `--window-title`: Optional substring filter when `--app` has multiple windows.
-- `--focus-on-act`: Briefly activate the target app before sending input (for games/CrossOver that ignore background events).
+- `--focus-on-act`: Activate the target app and route input through foreground hardware `pyautogui` while keeping cropped window vision (for games/CrossOver that ignore background events).
+- `--no-cursor-overlay`: Disable drawing the red/white cursor position overlay on captured screenshots.
 - `--cdp-url`: Connect to an existing Chrome/Chromium via Playwright CDP (e.g. `http://localhost:9222`).
 - `--tab-index`: Browser tab index when using `--cdp-url` (default: `0`).
 - `--tab-title`: Optional tab title substring when using `--cdp-url`.
