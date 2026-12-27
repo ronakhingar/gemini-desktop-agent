@@ -680,7 +680,7 @@ def _run_loop(
         )
         return 1
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(api_key=api_key, http_options={"timeout": 30_000})
     tools = [{"type": "computer_use", "environment": environment}]
 
     initial_screenshot = capture_fn()
