@@ -207,12 +207,26 @@ def _pointer_action(
     return {"status": "success", "x": px, "y": py}
 
 
+def _hid_click(sx: int, sy: int) -> None:
+    """Move cursor with a real kCGEventMouseMoved event, pause, then press/release."""
+    pyautogui.moveTo(sx, sy)
+    if window_manager.Quartz is not None:
+        ev_move = window_manager.Quartz.CGEventCreateMouseEvent(
+            None,
+            window_manager.Quartz.kCGEventMouseMoved,
+            (sx, sy),
+            window_manager.Quartz.kCGMouseButtonLeft,
+        )
+        window_manager.Quartz.CGEventPost(window_manager.Quartz.kCGHIDEventTap, ev_move)
+        time.sleep(0.05)
+    pyautogui.mouseDown(x=sx, y=sy, button="left")
+    time.sleep(0.08)
+    pyautogui.mouseUp(x=sx, y=sy, button="left")
+
+
 def _handle_click(args: dict[str, Any], width: int, height: int) -> dict[str, Any]:
     px, py = _denormalize_point(args, width, height)
-    pyautogui.moveTo(px, py)
-    pyautogui.mouseDown(x=px, y=py, button="left")
-    time.sleep(0.08)
-    pyautogui.mouseUp(x=px, y=py, button="left")
+    _hid_click(px, py)
     return {"status": "success", "x": px, "y": py}
 
 
@@ -383,10 +397,7 @@ def _execute_foreground_window_action(
     """Dispatch a window-cropped action to foreground PyAutoGUI at screen coordinates."""
     if name == "click":
         sx, sy = _window_point(params, bounds)
-        pyautogui.moveTo(sx, sy)
-        pyautogui.mouseDown(x=sx, y=sy, button="left")
-        time.sleep(0.08)
-        pyautogui.mouseUp(x=sx, y=sy, button="left")
+        _hid_click(sx, sy)
         return {"status": "success", "x": sx, "y": sy}
 
     fg_click_fns: dict[str, Callable[..., Any]] = {

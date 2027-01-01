@@ -50,7 +50,10 @@ class TestActionDispatch:
 
     @pytest.fixture(autouse=True)
     def mock_screen_size(self):
-        with patch.object(agent.pyautogui, "size", return_value=(1000, 1000)):
+        with (
+            patch.object(agent.pyautogui, "size", return_value=(1000, 1000)),
+            patch.object(agent.window_manager, "Quartz", None),
+        ):
             yield
 
     def test_click(self) -> None:
@@ -343,6 +346,7 @@ class TestBackgroundDispatch:
 
         refreshed_bounds = {"x": 200, "y": 100, "width": 1000, "height": 500}
         with (
+            patch.object(window_manager, "Quartz", None),
             patch.object(window_manager, "send_mouse_to_pid") as mock_mouse2,
             patch.object(window_manager, "activate_app") as mock_activate2,
             patch.object(window_manager, "get_window_bounds", return_value=refreshed_bounds) as mock_bounds,
